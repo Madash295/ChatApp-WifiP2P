@@ -2,6 +2,7 @@ package com.madash.practice
 
 import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pInfo
@@ -19,9 +20,16 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.core.app.ActivityCompat
+import androidx.lifecycle.lifecycleScope
+import com.madash.practice.Sockets.SocketConnectionStatus
+import com.madash.practice.Sockets.SocketManager
+import com.madash.practice.Sockets.SocketMessage
+import kotlinx.coroutines.launch
 import com.madash.practice.WifiDirect.WifiDirectBroadCastReceiver
 import com.madash.practice.WifiDirect.WifiDirectActionListner
 import com.madash.practice.WifiDirect.intentfilter
+
 import com.madash.practice.ui.theme.PracticeTheme
 
 class MainActivity : ComponentActivity() {
@@ -29,11 +37,23 @@ class MainActivity : ComponentActivity() {
     private lateinit var wifiP2pManager: WifiP2pManager
     private lateinit var wifiP2pChannel: WifiP2pManager.Channel
     private lateinit var receiver: WifiDirectBroadCastReceiver
+    private lateinit var socketManager: SocketManager
 
     private val peers = mutableStateListOf<WifiP2pDevice>()
+    private val chatMessages = mutableStateListOf<SocketMessage>()
 
-    // 🔹 Track connection status for UI
+    // UI States
     private var connectionStatus by mutableStateOf("Disconnected")
+    private var socketConnectionStatus by mutableStateOf("Not Connected")
+    private var currentScreen by mutableStateOf(Screen.CONNECTION)
+    private var isGroupOwner by mutableStateOf(false)
+    private var serverAddress by mutableStateOf("")
+    private var deviceName by mutableStateOf("Unknown Device")
+
+    enum class Screen {
+        CONNECTION,
+        CHAT
+    }
 
     private val permissionList = buildList {
         add(Manifest.permission.INTERNET)
@@ -65,6 +85,37 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        initializeWifiDirect()
+        initializeSocketManager()
+        requestPermissionLauncher.launch(permissionList)
+
+        enableEdgeToEdge()
+        setContent {
+            PracticeTheme {
+                when (currentScreen) {
+                    Screen.CONNECTION -> {
+                        ChooseConnection(
+                            peers = peers,
+                            connectionStatus = "$connectionStatus\nSocket: $socketConnectionStatus",
+                            onCreateClicked = { createConnection() },
+                            onJoinClicked = { joinConnection() },
+                            onPeerSelected = { device -> connectToDevice(device) }
+                        )
+                    }
+                    Screen.CHAT -> {
+                        ChatScreen(
+                            messages = chatMessages,
+                            deviceName = deviceName,
+                            onSendMessage = { message -> sendChatMessage(message) },
+                            onBackPressed = { currentScreen = Screen.CONNECTION }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun initializeWifiDirect() {
         wifiP2pManager = getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
         wifiP2pChannel = wifiP2pManager.initialize(this, mainLooper, null)
 
@@ -79,8 +130,14 @@ class MainActivity : ComponentActivity() {
                 override fun onConnectionInfoAvailable(wifiP2pInfo: WifiP2pInfo) {
                     connectionStatus = if (wifiP2pInfo.groupFormed) {
                         if (wifiP2pInfo.isGroupOwner) {
+                            isGroupOwner = true
+                            serverAddress = wifiP2pInfo.groupOwnerAddress.hostAddress ?: ""
+                            startSocketServer()
                             "Connected (Group Owner)"
                         } else {
+                            isGroupOwner = false
+                            serverAddress = wifiP2pInfo.groupOwnerAddress.hostAddress ?: ""
+                            connectToSocketServer()
                             "Connected (Client)"
                         }
                     } else {
@@ -91,10 +148,14 @@ class MainActivity : ComponentActivity() {
 
                 override fun onDisconnection() {
                     connectionStatus = "Disconnected"
+                    socketManager.disconnect()
+                    socketConnectionStatus = "Disconnected"
+                    currentScreen = Screen.CONNECTION
                     Log.d("MainActivity", "Disconnected")
                 }
 
                 override fun onSelfDeviceAvailable(device: WifiP2pDevice) {
+                    deviceName = device.deviceName
                     Log.d("MainActivity", "This device: ${device.deviceName}")
                 }
 
@@ -106,24 +167,95 @@ class MainActivity : ComponentActivity() {
 
                 override fun onChannelDisconnected() {
                     connectionStatus = "Channel disconnected"
+                    socketManager.disconnect()
                     Log.d("MainActivity", "Channel disconnected")
                 }
             }
         )
+    }
 
-        requestPermissionLauncher.launch(permissionList)
+    private fun initializeSocketManager() {
+        socketManager = SocketManager()
 
-        enableEdgeToEdge()
-        setContent {
-            PracticeTheme {
-                ChooseConnection(
-                    peers = peers,
-                    connectionStatus = connectionStatus,
-                    onCreateClicked = { createConnection() },
-                    onJoinClicked = { joinConnection() },
-                    onPeerSelected = { device -> connectToDevice(device) }
-                )
+        socketManager.onMessageReceived = { message ->
+            lifecycleScope.launch {
+                chatMessages.add(message)
+                Log.d("MainActivity", "Message received: ${message.content}")
             }
+        }
+
+        socketManager.onConnectionStatusChanged = { status ->
+            lifecycleScope.launch {
+                socketConnectionStatus = when (status) {
+                    is SocketConnectionStatus.SERVER_STARTED -> {
+                        "Server Started"
+                    }
+                    is SocketConnectionStatus.CONNECTED -> {
+                        currentScreen = Screen.CHAT
+                        "Connected to Server"
+                    }
+                    is SocketConnectionStatus.DISCONNECTED -> {
+                        currentScreen = Screen.CONNECTION
+                        "Socket Disconnected"
+                    }
+                    is SocketConnectionStatus.ERROR -> {
+                        "Error: ${status.message}"
+                    }
+                }
+            }
+        }
+
+        socketManager.onClientConnected = { clientId ->
+            lifecycleScope.launch {
+                val message = SocketMessage.createSystemMessage("Client connected: $clientId")
+                chatMessages.add(message)
+
+                // If we have clients, switch to chat screen
+                if (isGroupOwner && socketManager.getConnectedClients().isNotEmpty()) {
+                    currentScreen = Screen.CHAT
+                }
+            }
+        }
+
+        socketManager.onClientDisconnected = { clientId ->
+            lifecycleScope.launch {
+                val message = SocketMessage.createSystemMessage("Client disconnected: $clientId")
+                chatMessages.add(message)
+            }
+        }
+    }
+
+    private fun startSocketServer() {
+        lifecycleScope.launch {
+            try {
+                socketManager.startServer()
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Failed to start server: ${e.message}")
+                socketConnectionStatus = "Server failed: ${e.message}"
+            }
+        }
+    }
+
+    private fun connectToSocketServer() {
+        lifecycleScope.launch {
+            try {
+                socketManager.connectToServer(serverAddress)
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Failed to connect to server: ${e.message}")
+                socketConnectionStatus = "Connection failed: ${e.message}"
+            }
+        }
+    }
+
+    private fun sendChatMessage(messageText: String) {
+        lifecycleScope.launch {
+            val message = SocketMessage.createChatMessage(messageText, deviceName)
+
+            // Add to our own chat (for immediate feedback)
+            chatMessages.add(message.copy(senderId = "self"))
+
+            // Send to server/clients
+            socketManager.sendMessage(message)
         }
     }
 
@@ -137,7 +269,37 @@ class MainActivity : ComponentActivity() {
         unregisterReceiver(receiver)
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        socketManager.disconnect()
+    }
+
     private fun createConnection() {
+        // Always remove any existing group first
+        wifiP2pManager.removeGroup(wifiP2pChannel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                Log.d("MainActivity", "Previous group removed before creating new one")
+                doCreateGroup()
+            }
+
+            override fun onFailure(reason: Int) {
+                Log.e("MainActivity", "Failed to remove group: $reason, retrying anyway")
+                doCreateGroup()
+            }
+        })
+    }
+
+    private fun doCreateGroup() {
+        if (ActivityCompat.checkSelfPermission(
+                this,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) != PackageManager.PERMISSION_GRANTED || ActivityCompat.checkSelfPermission(
+                this,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         wifiP2pManager.createGroup(wifiP2pChannel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 connectionStatus = "Group created (Hosting)"
@@ -152,6 +314,31 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun joinConnection() {
+        // Remove any existing group before starting discovery
+        wifiP2pManager.removeGroup(wifiP2pChannel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                Log.d("MainActivity", "Previous group removed before joining")
+                doDiscoverPeers()
+            }
+
+            override fun onFailure(reason: Int) {
+                Log.e("MainActivity", "Failed to remove group: $reason, retrying discovery anyway")
+                doDiscoverPeers()
+            }
+        })
+    }
+
+    private fun doDiscoverPeers() {
+        if (ActivityCompat.checkSelfPermission(
+                this,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) != PackageManager.PERMISSION_GRANTED || ActivityCompat.checkSelfPermission(
+                this,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         wifiP2pManager.discoverPeers(wifiP2pChannel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 connectionStatus = "Discovering peers..."
@@ -171,6 +358,16 @@ class MainActivity : ComponentActivity() {
             wps.setup = WpsInfo.PBC
         }
 
+        if (ActivityCompat.checkSelfPermission(
+                this,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) != PackageManager.PERMISSION_GRANTED || ActivityCompat.checkSelfPermission(
+                this,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         wifiP2pManager.connect(wifiP2pChannel, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 connectionStatus = "Connecting to ${device.deviceName}..."
